@@ -188,8 +188,10 @@ footer.note a { color: var(--muted); }
   'use strict';
 
   // ---------- Config ----------
+  // Public Overpass servers, tried in order until one returns valid data
   const OVERPASS = [
     'https://overpass-api.de/api/interpreter',
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
     'https://overpass.private.coffee/api/interpreter',
   ];
   const NOMINATIM = 'https://nominatim.openstreetmap.org/search';
@@ -324,20 +326,37 @@ footer.note a { color: var(--muted); }
   }
 
   async function overpass(query) {
-    let lastErr;
+    const problems = [];
     for (const ep of OVERPASS) {
+      const host = new URL(ep).host;
       try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 200000);
         const res = await fetch(ep, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
           body: 'data=' + encodeURIComponent(query),
-        });
-        if (res.status === 429 || res.status >= 500) { lastErr = new Error(`server busy (${res.status})`); continue; }
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        return await res.json();
-      } catch (e) { lastErr = e; }
+          signal: ctrl.signal,
+        }).finally(() => clearTimeout(timer));
+        const text = await res.text();
+        let data = null;
+        try { data = JSON.parse(text); } catch { /* not JSON: an error or "busy" page */ }
+        if (res.ok && data && Array.isArray(data.elements)) {
+          // Overpass reports timeouts and memory limits in "remark" while still answering 200
+          if (data.remark && /error|timed out|out of memory/i.test(data.remark) && !data.elements.length) {
+            problems.push(`${host}: ${data.remark.slice(0, 120)}`);
+            continue;
+          }
+          return data;
+        }
+        const msg = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+        problems.push(`${host}: ${res.status === 429 ? 'too many requests' : 'HTTP ' + res.status}${msg ? ' (' + msg + ')' : ''}`);
+      } catch (e) {
+        problems.push(`${host}: ${e.name === 'AbortError' ? 'no answer in time' : 'could not connect'}`);
+      }
     }
-    throw lastErr || new Error('no Overpass server reachable');
+    console.warn('Overpass failures:', problems);
+    throw new Error('all map data servers failed. ' + problems.join(' | '));
   }
 
   els.search.addEventListener('click', async () => {
@@ -357,7 +376,7 @@ footer.note a { color: var(--muted); }
       render();
       if (results.length) map.fitBounds(circle.getBounds(), { padding: [20, 20] });
     } catch (e) {
-      status('Search failed: ' + e.message + '. Try a smaller radius or try again shortly.', true);
+      status('Search failed: ' + e.message + ' Wait a minute and try again, or use a smaller radius.', true);
     } finally {
       els.search.disabled = false;
     }
